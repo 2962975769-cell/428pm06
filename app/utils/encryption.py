@@ -1,4 +1,5 @@
 import base64
+import hashlib
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
@@ -6,23 +7,36 @@ from cryptography.hazmat.backends import default_backend
 import os
 from flask import current_app
 
+FIXED_SALT = b'\x8a\xf3\xd2\x9b\x1c\x7e\x4f\x2a\x9d\x5c\x8b\x3e\x7f\x1a\x6d\x0e'
+
 class EncryptionUtil:
     _fernet = None
+    _key = None
+    
+    @classmethod
+    def _derive_key(cls, password: str) -> bytes:
+        kdf = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=FIXED_SALT,
+            iterations=100000,
+            backend=default_backend()
+        )
+        return base64.urlsafe_b64encode(kdf.derive(password.encode()))
     
     @classmethod
     def _get_fernet(cls):
         if cls._fernet is None:
-            password = current_app.config.get('ENCRYPTION_KEY', 'default-encryption-key')
-            salt = os.urandom(16)
-            kdf = PBKDF2HMAC(
-                algorithm=hashes.SHA256(),
-                length=32,
-                salt=salt,
-                iterations=100000,
-                backend=default_backend()
-            )
-            key = base64.urlsafe_b64encode(kdf.derive(password.encode()))
+            encryption_key = current_app.config.get('ENCRYPTION_KEY')
+            if not encryption_key:
+                raise ValueError("ENCRYPTION_KEY is not configured. Please set it in environment variables.")
+            
+            if len(encryption_key) < 16:
+                raise ValueError("ENCRYPTION_KEY must be at least 16 characters long.")
+            
+            key = cls._derive_key(encryption_key)
             cls._fernet = Fernet(key)
+        
         return cls._fernet
     
     @staticmethod
@@ -42,8 +56,8 @@ class EncryptionUtil:
             decoded = base64.urlsafe_b64decode(encrypted_data.encode())
             decrypted = fernet.decrypt(decoded)
             return decrypted.decode()
-        except Exception:
-            return encrypted_data
+        except Exception as e:
+            raise ValueError(f"Decryption failed: {str(e)}")
     
     @staticmethod
     def mask_id_card(id_card: str) -> str:
@@ -59,5 +73,37 @@ class EncryptionUtil:
     
     @staticmethod
     def hash_data(data: str) -> str:
-        import hashlib
         return hashlib.sha256(data.encode()).hexdigest()
+    
+    @staticmethod
+    def hash_password(password: str) -> str:
+        salt = os.urandom(32)
+        kdf = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=salt,
+            iterations=100000,
+            backend=default_backend()
+        )
+        key = kdf.derive(password.encode())
+        return base64.urlsafe_b64encode(salt + key).decode()
+    
+    @staticmethod
+    def verify_password(password: str, stored_hash: str) -> bool:
+        try:
+            decoded = base64.urlsafe_b64decode(stored_hash.encode())
+            salt = decoded[:32]
+            stored_key = decoded[32:]
+            
+            kdf = PBKDF2HMAC(
+                algorithm=hashes.SHA256(),
+                length=32,
+                salt=salt,
+                iterations=100000,
+                backend=default_backend()
+            )
+            derived_key = kdf.derive(password.encode())
+            
+            return derived_key == stored_key
+        except Exception:
+            return False

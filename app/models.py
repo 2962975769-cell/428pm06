@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal
 from app import db
 from werkzeug.security import generate_password_hash, check_password_hash
 import enum
@@ -43,6 +44,20 @@ class ComplaintStatus(enum.Enum):
     RESOLVED = 'resolved'
     CLOSED = 'closed'
 
+class AppointmentStatus(enum.Enum):
+    PENDING = 'pending'
+    CONFIRMED = 'confirmed'
+    REJECTED = 'rejected'
+    CANCELLED = 'cancelled'
+    COMPLETED = 'completed'
+
+class TransactionType(enum.Enum):
+    RECHARGE = 'recharge'
+    WITHDRAW = 'withdraw'
+    RENT = 'rent'
+    DEPOSIT = 'deposit'
+    REFUND = 'refund'
+
 class User(db.Model):
     __tablename__ = 'users'
     
@@ -66,8 +81,13 @@ class User(db.Model):
     verification_status = db.Column(db.Enum(VerificationStatus), default=VerificationStatus.PENDING)
     verification_time = db.Column(db.DateTime, nullable=True)
     
-    balance = db.Column(db.Float, default=0.0)
+    balance = db.Column(db.Numeric(12, 2), default=Decimal('0.00'))
+    frozen_balance = db.Column(db.Numeric(12, 2), default=Decimal('0.00'))
     credit_score = db.Column(db.Integer, default=100)
+    
+    login_attempts = db.Column(db.Integer, default=0)
+    last_failed_login = db.Column(db.DateTime, nullable=True)
+    locked_until = db.Column(db.DateTime, nullable=True)
     
     favorites = db.relationship('Favorite', backref='user', lazy='dynamic')
     appointments = db.relationship('Appointment', backref='tenant', lazy='dynamic')
@@ -79,12 +99,18 @@ class User(db.Model):
     received_messages = db.relationship('Message', foreign_keys='Message.receiver_id', backref='receiver', lazy='dynamic')
     complaints = db.relationship('Complaint', backref='complainant', lazy='dynamic')
     payments = db.relationship('Payment', backref='user', lazy='dynamic')
+    transactions = db.relationship('Transaction', backref='user', lazy='dynamic')
     
     def set_password(self, password):
         self.password_hash = generate_password_hash(password)
     
     def check_password(self, password):
         return check_password_hash(self.password_hash, password)
+    
+    def is_locked(self):
+        if self.locked_until and self.locked_until > datetime.utcnow():
+            return True
+        return False
     
     def to_dict(self):
         return {
@@ -98,7 +124,8 @@ class User(db.Model):
             'is_verified': self.verification_status == VerificationStatus.VERIFIED,
             'verification_status': self.verification_status.value if self.verification_status else None,
             'credit_score': self.credit_score,
-            'balance': self.balance
+            'balance': float(self.balance) if self.balance else 0.0,
+            'is_locked': self.is_locked()
         }
 
 class House(db.Model):
@@ -108,7 +135,7 @@ class House(db.Model):
     landlord_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
     title = db.Column(db.String(200), nullable=False)
     description = db.Column(db.Text, nullable=True)
-    price = db.Column(db.Float, nullable=False)
+    price = db.Column(db.Numeric(12, 2), nullable=False)
     price_unit = db.Column(db.String(20), default='month')
     area = db.Column(db.Float, nullable=True)
     rooms = db.Column(db.Integer, nullable=True)
@@ -159,7 +186,7 @@ class House(db.Model):
             'landlord_id': self.landlord_id,
             'title': self.title,
             'description': self.description,
-            'price': self.price,
+            'price': float(self.price) if self.price else 0.0,
             'price_unit': self.price_unit,
             'area': self.area,
             'rooms': self.rooms,
@@ -214,7 +241,7 @@ class Appointment(db.Model):
     contact_phone = db.Column(db.String(20), nullable=False)
     message = db.Column(db.Text, nullable=True)
     
-    status = db.Column(db.String(20), default='pending')
+    status = db.Column(db.Enum(AppointmentStatus), default=AppointmentStatus.PENDING)
     landlord_response = db.Column(db.Text, nullable=True)
     
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
@@ -231,7 +258,7 @@ class Appointment(db.Model):
             'contact_name': self.contact_name,
             'contact_phone': self.contact_phone,
             'message': self.message,
-            'status': self.status,
+            'status': self.status.value if self.status else None,
             'landlord_response': self.landlord_response,
             'created_at': self.created_at.isoformat() if self.created_at else None
         }
@@ -247,8 +274,8 @@ class RentalContract(db.Model):
     
     start_date = db.Column(db.Date, nullable=False)
     end_date = db.Column(db.Date, nullable=False)
-    rent_amount = db.Column(db.Float, nullable=False)
-    deposit_amount = db.Column(db.Float, nullable=False)
+    rent_amount = db.Column(db.Numeric(12, 2), nullable=False)
+    deposit_amount = db.Column(db.Numeric(12, 2), nullable=False)
     payment_cycle = db.Column(db.String(20), default='month')
     
     tenant_signature = db.Column(db.String(500), nullable=True)
@@ -275,13 +302,47 @@ class RentalContract(db.Model):
             'house_id': self.house_id,
             'start_date': self.start_date.isoformat() if self.start_date else None,
             'end_date': self.end_date.isoformat() if self.end_date else None,
-            'rent_amount': self.rent_amount,
-            'deposit_amount': self.deposit_amount,
+            'rent_amount': float(self.rent_amount) if self.rent_amount else 0.0,
+            'deposit_amount': float(self.deposit_amount) if self.deposit_amount else 0.0,
             'payment_cycle': self.payment_cycle,
             'tenant_signed': self.tenant_signature is not None,
             'landlord_signed': self.landlord_signature is not None,
             'status': self.status.value if self.status else None,
             'special_terms': self.special_terms,
+            'created_at': self.created_at.isoformat() if self.created_at else None
+        }
+
+class Transaction(db.Model):
+    __tablename__ = 'transactions'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    transaction_no = db.Column(db.String(50), unique=True, nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
+    
+    transaction_type = db.Column(db.Enum(TransactionType), nullable=False)
+    amount = db.Column(db.Numeric(12, 2), nullable=False)
+    balance_before = db.Column(db.Numeric(12, 2), nullable=False)
+    balance_after = db.Column(db.Numeric(12, 2), nullable=False)
+    
+    reference_id = db.Column(db.Integer, nullable=True)
+    reference_type = db.Column(db.String(50), nullable=True)
+    
+    description = db.Column(db.String(200), nullable=True)
+    
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'transaction_no': self.transaction_no,
+            'user_id': self.user_id,
+            'transaction_type': self.transaction_type.value if self.transaction_type else None,
+            'amount': float(self.amount) if self.amount else 0.0,
+            'balance_before': float(self.balance_before) if self.balance_before else 0.0,
+            'balance_after': float(self.balance_after) if self.balance_after else 0.0,
+            'reference_id': self.reference_id,
+            'reference_type': self.reference_type,
+            'description': self.description,
             'created_at': self.created_at.isoformat() if self.created_at else None
         }
 
@@ -293,7 +354,7 @@ class Payment(db.Model):
     user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
     contract_id = db.Column(db.Integer, db.ForeignKey('rental_contracts.id'), nullable=True)
     
-    amount = db.Column(db.Float, nullable=False)
+    amount = db.Column(db.Numeric(12, 2), nullable=False)
     payment_type = db.Column(db.String(50), nullable=False)
     payment_method = db.Column(db.String(50), default='wechat')
     
@@ -312,7 +373,7 @@ class Payment(db.Model):
             'payment_no': self.payment_no,
             'user_id': self.user_id,
             'contract_id': self.contract_id,
-            'amount': self.amount,
+            'amount': float(self.amount) if self.amount else 0.0,
             'payment_type': self.payment_type,
             'payment_method': self.payment_method,
             'status': self.status.value if self.status else None,
@@ -491,8 +552,8 @@ class PriceHistory(db.Model):
     
     id = db.Column(db.Integer, primary_key=True)
     house_id = db.Column(db.Integer, db.ForeignKey('houses.id'), nullable=False)
-    old_price = db.Column(db.Float, nullable=False)
-    new_price = db.Column(db.Float, nullable=False)
+    old_price = db.Column(db.Numeric(12, 2), nullable=False)
+    new_price = db.Column(db.Numeric(12, 2), nullable=False)
     change_reason = db.Column(db.String(200), nullable=True)
     
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
@@ -501,8 +562,8 @@ class PriceHistory(db.Model):
         return {
             'id': self.id,
             'house_id': self.house_id,
-            'old_price': self.old_price,
-            'new_price': self.new_price,
+            'old_price': float(self.old_price) if self.old_price else 0.0,
+            'new_price': float(self.new_price) if self.new_price else 0.0,
             'change_reason': self.change_reason,
             'created_at': self.created_at.isoformat() if self.created_at else None
         }
@@ -557,5 +618,25 @@ class Recommendation(db.Model):
             'score': self.score,
             'reason': self.reason,
             'recommendation_type': self.recommendation_type,
+            'created_at': self.created_at.isoformat() if self.created_at else None
+        }
+
+class BlacklistedToken(db.Model):
+    __tablename__ = 'blacklisted_tokens'
+    
+    id = db.Column(db.Integer, primary_key=True)
+    jti = db.Column(db.String(36), unique=True, nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
+    token_type = db.Column(db.String(20), nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'jti': self.jti,
+            'user_id': self.user_id,
+            'token_type': self.token_type,
+            'expires_at': self.expires_at.isoformat() if self.expires_at else None,
             'created_at': self.created_at.isoformat() if self.created_at else None
         }

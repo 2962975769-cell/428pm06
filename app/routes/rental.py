@@ -1,19 +1,23 @@
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from datetime import datetime, date
+from decimal import Decimal
 from app import db
 from app.models import (
     User, House, HouseStatus, Appointment, RentalContract, 
-    RentalStatus, Payment, PaymentStatus, VerificationStatus
+    RentalStatus, Payment, PaymentStatus, VerificationStatus,
+    AppointmentStatus
 )
 from app.utils.contract_generator import ContractGenerator
 from app.utils.file_upload import FileUploadUtil
+from app.utils.rate_limit import rate_limit
+from app.utils.jwt_blacklist import jwt_required_with_blacklist
 import json
 
 rental_bp = Blueprint('rental', __name__)
 
 @rental_bp.route('/appointments', methods=['GET'])
-@jwt_required()
+@jwt_required_with_blacklist()
 def get_appointments():
     user_id = get_jwt_identity()
     page = request.args.get('page', 1, type=int)
@@ -25,7 +29,11 @@ def get_appointments():
     )
     
     if status:
-        query = query.filter(Appointment.status == status)
+        try:
+            status_enum = AppointmentStatus[status.upper()]
+            query = query.filter(Appointment.status == status_enum)
+        except (KeyError, ValueError):
+            pass
     
     query = query.order_by(Appointment.created_at.desc())
     pagination = query.paginate(page=page, per_page=per_page, error_out=False)
@@ -38,7 +46,7 @@ def get_appointments():
         if house:
             appt_dict['house_title'] = house.title
             appt_dict['house_address'] = house.address
-            appt_dict['house_price'] = house.price
+            appt_dict['house_price'] = float(house.price) if house.price else 0
             appt_dict['main_image'] = house.main_image
         
         tenant = User.query.get(appt.tenant_id)
@@ -56,7 +64,8 @@ def get_appointments():
     }), 200
 
 @rental_bp.route('/appointments', methods=['POST'])
-@jwt_required()
+@jwt_required_with_blacklist()
+@rate_limit(limit=5, window_seconds=60, key_prefix='create_appointment')
 def create_appointment():
     user_id = get_jwt_identity()
     user = User.query.get(user_id)
@@ -94,7 +103,7 @@ def create_appointment():
     existing = Appointment.query.filter(
         Appointment.tenant_id == user_id,
         Appointment.house_id == house_id,
-        Appointment.status.in_(['pending', 'confirmed'])
+        Appointment.status.in_([AppointmentStatus.PENDING, AppointmentStatus.CONFIRMED])
     ).first()
     
     if existing:
@@ -109,7 +118,7 @@ def create_appointment():
         contact_name=contact_name,
         contact_phone=contact_phone,
         message=message,
-        status='pending'
+        status=AppointmentStatus.PENDING
     )
     
     db.session.add(appointment)
@@ -121,7 +130,7 @@ def create_appointment():
     }), 201
 
 @rental_bp.route('/appointments/<int:appointment_id>/confirm', methods=['POST'])
-@jwt_required()
+@jwt_required_with_blacklist()
 def confirm_appointment(appointment_id):
     user_id = get_jwt_identity()
     appointment = Appointment.query.get(appointment_id)
@@ -132,7 +141,7 @@ def confirm_appointment(appointment_id):
     if appointment.landlord_id != user_id:
         return jsonify({'error': '无权操作此预约'}), 403
     
-    if appointment.status != 'pending':
+    if appointment.status != AppointmentStatus.PENDING:
         return jsonify({'error': '该预约已被处理'}), 400
     
     data = request.get_json()
@@ -140,11 +149,11 @@ def confirm_appointment(appointment_id):
     response = data.get('response')
     
     if action == 'confirm':
-        appointment.status = 'confirmed'
+        appointment.status = AppointmentStatus.CONFIRMED
         appointment.landlord_response = response or '房东已确认预约'
         message = '预约已确认'
     elif action == 'reject':
-        appointment.status = 'rejected'
+        appointment.status = AppointmentStatus.REJECTED
         appointment.landlord_response = response or '房东拒绝了预约'
         message = '预约已拒绝'
     else:
@@ -158,7 +167,7 @@ def confirm_appointment(appointment_id):
     }), 200
 
 @rental_bp.route('/appointments/<int:appointment_id>/cancel', methods=['POST'])
-@jwt_required()
+@jwt_required_with_blacklist()
 def cancel_appointment(appointment_id):
     user_id = get_jwt_identity()
     appointment = Appointment.query.get(appointment_id)
@@ -169,16 +178,16 @@ def cancel_appointment(appointment_id):
     if appointment.tenant_id != user_id and appointment.landlord_id != user_id:
         return jsonify({'error': '无权取消此预约'}), 403
     
-    if appointment.status not in ['pending', 'confirmed']:
+    if appointment.status not in [AppointmentStatus.PENDING, AppointmentStatus.CONFIRMED]:
         return jsonify({'error': '该预约已无法取消'}), 400
     
-    appointment.status = 'cancelled'
+    appointment.status = AppointmentStatus.CANCELLED
     db.session.commit()
     
     return jsonify({'message': '预约已取消'}), 200
 
 @rental_bp.route('/contracts', methods=['GET'])
-@jwt_required()
+@jwt_required_with_blacklist()
 def get_contracts():
     user_id = get_jwt_identity()
     page = request.args.get('page', 1, type=int)
@@ -236,7 +245,8 @@ def get_contracts():
     }), 200
 
 @rental_bp.route('/contracts', methods=['POST'])
-@jwt_required()
+@jwt_required_with_blacklist()
+@rate_limit(limit=3, window_seconds=60, key_prefix='create_contract')
 def create_contract():
     user_id = get_jwt_identity()
     user = User.query.get(user_id)
@@ -278,6 +288,14 @@ def create_contract():
     if end_date <= start_date:
         return jsonify({'error': '结束日期必须晚于开始日期'}), 400
     
+    try:
+        rent_amount = Decimal(str(rent_amount))
+        deposit_amount = Decimal(str(deposit_amount))
+        if rent_amount <= Decimal('0') or deposit_amount < Decimal('0'):
+            raise ValueError()
+    except:
+        return jsonify({'error': '金额格式无效'}), 400
+    
     contract_no = ContractGenerator.generate_contract_no()
     
     contract = RentalContract(
@@ -287,8 +305,8 @@ def create_contract():
         house_id=house_id,
         start_date=start_date,
         end_date=end_date,
-        rent_amount=float(rent_amount),
-        deposit_amount=float(deposit_amount),
+        rent_amount=rent_amount,
+        deposit_amount=deposit_amount,
         payment_cycle=payment_cycle,
         special_terms=special_terms,
         status=RentalStatus.PENDING
@@ -311,8 +329,8 @@ def create_contract():
         'house_bathrooms': house.bathrooms or 0,
         'start_date': start_date.strftime('%Y年%m月%d日'),
         'end_date': end_date.strftime('%Y年%m月%d日'),
-        'rent_amount': rent_amount,
-        'deposit_amount': deposit_amount,
+        'rent_amount': float(rent_amount),
+        'deposit_amount': float(deposit_amount),
         'payment_cycle': '每月' if payment_cycle == 'month' else '每季度',
         'special_terms': special_terms,
         'sign_date': datetime.now().strftime('%Y年%m月%d日')
@@ -327,7 +345,7 @@ def create_contract():
     }), 201
 
 @rental_bp.route('/contracts/<int:contract_id>/sign', methods=['POST'])
-@jwt_required()
+@jwt_required_with_blacklist()
 def sign_contract(contract_id):
     user_id = get_jwt_identity()
     contract = RentalContract.query.get(contract_id)
@@ -369,7 +387,7 @@ def sign_contract(contract_id):
     }), 200
 
 @rental_bp.route('/contracts/<int:contract_id>', methods=['GET'])
-@jwt_required()
+@jwt_required_with_blacklist()
 def get_contract_detail(contract_id):
     user_id = get_jwt_identity()
     contract = RentalContract.query.get(contract_id)
@@ -407,7 +425,7 @@ def get_contract_detail(contract_id):
     return jsonify({'contract': contract_dict}), 200
 
 @rental_bp.route('/contracts/<int:contract_id>/terminate', methods=['POST'])
-@jwt_required()
+@jwt_required_with_blacklist()
 def terminate_contract(contract_id):
     user_id = get_jwt_identity()
     contract = RentalContract.query.get(contract_id)

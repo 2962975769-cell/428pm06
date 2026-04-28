@@ -27,6 +27,17 @@ def create_app(config_name='default'):
     global redis_client
     redis_client = Redis.from_url(app.config['REDIS_URL'])
     
+    @jwt.token_in_blocklist_loader
+    def check_if_token_in_blocklist(jwt_header, jwt_payload):
+        from app.utils.jwt_blacklist import TokenBlacklist
+        jti = jwt_payload.get('jti')
+        user_id = jwt_payload.get('sub')
+        if jti and TokenBlacklist.is_blacklisted(jti):
+            return True
+        if user_id and TokenBlacklist.is_user_tokens_revoked(user_id):
+            return True
+        return False
+    
     from app.routes.auth import auth_bp
     from app.routes.user import user_bp
     from app.routes.house import house_bp

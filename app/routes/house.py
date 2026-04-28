@@ -1,13 +1,24 @@
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from datetime import datetime
+from decimal import Decimal
 from app import db
 from app.models import House, HouseStatus, VerificationStatus, Favorite, PriceHistory, User
 from app.utils.file_upload import FileUploadUtil
 from app.utils.map_service import MapService
+from app.utils.rate_limit import rate_limit
+from app.utils.jwt_blacklist import jwt_required_with_blacklist
 import json
 
 house_bp = Blueprint('house', __name__)
+
+def parse_decimal(value, default=Decimal('0')):
+    if value is None:
+        return default
+    try:
+        return Decimal(str(value))
+    except:
+        return default
 
 @house_bp.route('/list', methods=['GET'])
 def get_house_list():
@@ -37,12 +48,20 @@ def get_house_list():
     if district:
         query = query.filter(House.district == district)
     
-    min_price = request.args.get('min_price', type=float)
-    max_price = request.args.get('max_price', type=float)
+    min_price = request.args.get('min_price')
+    max_price = request.args.get('max_price')
     if min_price is not None:
-        query = query.filter(House.price >= min_price)
+        try:
+            min_price_dec = Decimal(min_price)
+            query = query.filter(House.price >= min_price_dec)
+        except:
+            pass
     if max_price is not None:
-        query = query.filter(House.price <= max_price)
+        try:
+            max_price_dec = Decimal(max_price)
+            query = query.filter(House.price <= max_price_dec)
+        except:
+            pass
     
     rooms = request.args.get('rooms', type=int)
     if rooms:
@@ -124,12 +143,18 @@ def map_search():
         House.longitude.isnot(None)
     )
     
-    min_price = request.args.get('min_price', type=float)
-    max_price = request.args.get('max_price', type=float)
+    min_price = request.args.get('min_price')
+    max_price = request.args.get('max_price')
     if min_price is not None:
-        query = query.filter(House.price >= min_price)
+        try:
+            query = query.filter(House.price >= Decimal(min_price))
+        except:
+            pass
     if max_price is not None:
-        query = query.filter(House.price <= max_price)
+        try:
+            query = query.filter(House.price <= Decimal(max_price))
+        except:
+            pass
     
     rooms = request.args.get('rooms', type=int)
     if rooms:
@@ -146,14 +171,20 @@ def map_search():
     }), 200
 
 @house_bp.route('/<int:house_id>', methods=['GET'])
+@rate_limit(limit=100, window_seconds=60, key_prefix='house_detail')
 def get_house_detail(house_id):
     house = House.query.get(house_id)
     
     if not house:
         return jsonify({'error': '房源不存在'}), 404
     
-    house.view_count += 1
+    db.session.query(House).filter(House.id == house_id).update(
+        {House.view_count: House.view_count + 1},
+        synchronize_session=False
+    )
     db.session.commit()
+    
+    house = House.query.get(house_id)
     
     house_dict = house.to_dict()
     
@@ -169,7 +200,8 @@ def get_house_detail(house_id):
     return jsonify({'house': house_dict}), 200
 
 @house_bp.route('', methods=['POST'])
-@jwt_required()
+@jwt_required_with_blacklist()
+@rate_limit(limit=5, window_seconds=300, key_prefix='create_house')
 def create_house():
     user_id = get_jwt_identity()
     user = User.query.get(user_id)
@@ -184,13 +216,27 @@ def create_house():
         if field not in data:
             return jsonify({'error': f'缺少必要字段: {field}'}), 400
     
+    try:
+        price = Decimal(str(data.get('price', '0')))
+        if price <= Decimal('0'):
+            raise ValueError()
+    except:
+        return jsonify({'error': '价格格式无效'}), 400
+    
+    try:
+        area = float(data.get('area', '0'))
+        if area <= 0:
+            raise ValueError()
+    except:
+        return jsonify({'error': '面积格式无效'}), 400
+    
     house = House(
         landlord_id=user_id,
         title=data.get('title'),
         description=data.get('description'),
-        price=float(data.get('price', 0)),
+        price=price,
         price_unit=data.get('price_unit', 'month'),
-        area=float(data.get('area', 0)),
+        area=area,
         rooms=int(data.get('rooms', 0)),
         bathrooms=int(data.get('bathrooms', 0) if data.get('bathrooms') else 0),
         floor=int(data.get('floor', 0) if data.get('floor') else 0),
@@ -243,7 +289,8 @@ def create_house():
     }), 201
 
 @house_bp.route('/<int:house_id>', methods=['PUT'])
-@jwt_required()
+@jwt_required_with_blacklist()
+@rate_limit(limit=10, window_seconds=60, key_prefix='update_house')
 def update_house(house_id):
     user_id = get_jwt_identity()
     house = House.query.get(house_id)
@@ -263,20 +310,45 @@ def update_house(house_id):
         'address', 'facilities', 'tags'
     ]
     
+    old_price = house.price
+    price_changed = False
+    
     for field in allowed_fields:
         if field in data:
-            if field == 'price' or field == 'area':
-                setattr(house, field, float(data[field]))
+            if field == 'price':
+                try:
+                    new_price = Decimal(str(data[field]))
+                    if new_price <= Decimal('0'):
+                        raise ValueError()
+                    if new_price != house.price:
+                        price_changed = True
+                    setattr(house, field, new_price)
+                except:
+                    return jsonify({'error': '价格格式无效'}), 400
+            elif field == 'area':
+                try:
+                    area_val = float(data[field])
+                    if area_val < 0:
+                        raise ValueError()
+                    setattr(house, field, area_val)
+                except:
+                    return jsonify({'error': '面积格式无效'}), 400
             elif field in ['rooms', 'bathrooms', 'floor', 'total_floors']:
-                setattr(house, field, int(data[field]))
+                try:
+                    int_val = int(data[field])
+                    if int_val < 0:
+                        raise ValueError()
+                    setattr(house, field, int_val)
+                except:
+                    return jsonify({'error': f'{field} 格式无效'}), 400
             else:
                 setattr(house, field, data[field])
     
-    if 'price' in data and float(data['price']) != house.price:
+    if price_changed and 'price' in data:
         price_history = PriceHistory(
             house_id=house.id,
-            old_price=house.price,
-            new_price=float(data['price']),
+            old_price=old_price,
+            new_price=house.price,
             change_reason='房东修改价格'
         )
         db.session.add(price_history)
@@ -317,7 +389,8 @@ def update_house(house_id):
     }), 200
 
 @house_bp.route('/<int:house_id>', methods=['DELETE'])
-@jwt_required()
+@jwt_required_with_blacklist()
+@rate_limit(limit=5, window_seconds=60, key_prefix='delete_house')
 def delete_house(house_id):
     user_id = get_jwt_identity()
     house = House.query.get(house_id)
@@ -356,7 +429,7 @@ def get_price_history(house_id):
     history = PriceHistory.query.filter_by(house_id=house_id).order_by(PriceHistory.created_at.desc()).all()
     
     return jsonify({
-        'current_price': house.price,
+        'current_price': float(house.price) if house.price else 0.0,
         'price_history': [h.to_dict() for h in history]
     }), 200
 
